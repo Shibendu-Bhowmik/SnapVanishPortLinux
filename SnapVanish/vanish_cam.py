@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import shutil
 import sys
 import time
 import urllib.error
@@ -155,6 +156,25 @@ def choose_mode() -> str | None:
         cv2.destroyWindow(title)
 
 
+def virtual_camera_help(error: Exception) -> str:
+    """Explain the missing virtual-camera driver for the current platform."""
+    if platform.system() == "Linux":
+        return (
+            "Webcam virtuale non disponibile. Installa pyvirtualcam e carica il "
+            "modulo v4l2loopback: sudo modprobe v4l2loopback video_nr=10 "
+            "card_label=SnapVanish exclusive_caps=1 (dispositivo /dev/video10). "
+            "Avvia da AVVIA_LINUX.sh per installare le dipendenze. "
+            f"Dettaglio: {error}"
+        )
+    return (
+        "Webcam virtuale non disponibile. Installa OBS Studio (con il driver "
+        "OBS Virtual Camera) oppure Unity Capture. Se usi OBS Virtual Camera, "
+        "ferma 'Avvia fotocamera virtuale' in OBS. "
+        "Avvia da AVVIA_LOCALE.bat per installare pyvirtualcam. "
+        f"Dettaglio: {error}"
+    )
+
+
 def open_virtual_camera(args: argparse.Namespace, width: int, height: int):
     if args.virtual_camera is False:
         return None
@@ -167,13 +187,7 @@ def open_virtual_camera(args: argparse.Namespace, width: int, height: int):
             backend=args.virtual_backend, device=args.virtual_device,
         )
     except (ImportError, RuntimeError, OSError, ValueError) as error:
-        message = (
-            "Webcam virtuale non disponibile. Installa OBS Studio (con il driver "
-            "OBS Virtual Camera) oppure Unity Capture. Se usi OBS Virtual Camera, "
-            "ferma 'Avvia fotocamera virtuale' in OBS. "
-            "Avvia da AVVIA_LOCALE.bat per installare pyvirtualcam. "
-            f"Dettaglio: {error}"
-        )
+        message = virtual_camera_help(error)
         if args.virtual_camera is True or args.virtual_backend or args.virtual_device:
             raise RuntimeError(message) from error
         print(f"[Webcam] {message}\n[Webcam] Proseguo con l'anteprima locale.")
@@ -223,8 +237,15 @@ def download_models(mode: str = "normal") -> None:
 
 
 def open_camera(index: int, width: int, height: int) -> cv2.VideoCapture:
-    if platform.system() == "Windows":
+    system = platform.system()
+    if system == "Windows":
         capture = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+        if not capture.isOpened():
+            capture.release()
+            capture = cv2.VideoCapture(index)
+    elif system == "Linux":
+        # V4L2 e il backend nativo; il fallback automatico copre FFmpeg/GStreamer.
+        capture = cv2.VideoCapture(index, cv2.CAP_V4L2)
         if not capture.isOpened():
             capture.release()
             capture = cv2.VideoCapture(index)
@@ -232,6 +253,12 @@ def open_camera(index: int, width: int, height: int) -> cv2.VideoCapture:
         capture = cv2.VideoCapture(index)
 
     if not capture.isOpened():
+        if system == "Linux":
+            raise RuntimeError(
+                f"Webcam {index} non disponibile su /dev/video{index}. "
+                "Controlla 'v4l2-ctl --list-devices', i permessi (gruppo video) e le "
+                "altre app che usano la webcam, oppure prova --camera 2."
+            )
         raise RuntimeError(
             f"Webcam {index} non disponibile. Chiudi le altre app oppure prova --camera 1."
         )
@@ -632,6 +659,15 @@ def set_fullscreen(enabled: bool) -> None:
     cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, mode)
 
 
+def audio_decoder_available() -> bool:
+    """True when pygame.mixer or the ffplay fallback can decode vanish.MP3."""
+    try:
+        import pygame.mixer  # noqa: F401  (decoder bundled with the build)
+        return True
+    except ImportError:
+        return shutil.which("ffplay") is not None
+
+
 def self_test() -> int:
     """Check bundled resources and model initialization without opening a webcam."""
     required = (SEGMENTER_MODEL, GESTURE_MODEL, HAND_MODEL, SOUND_PATH)
@@ -639,7 +675,11 @@ def self_test() -> int:
     if missing:
         raise RuntimeError(f"Risorse mancanti: {', '.join(missing)}")
     load_log()
-    import pygame.mixer  # The distributed build must contain its MP3 decoder.
+    if not audio_decoder_available():
+        raise RuntimeError(
+            "Nessun decoder audio per vanish.MP3: installa pygame con il mixer "
+            "oppure ffmpeg (comando ffplay)."
+        )
     for mode in ("normal", "naruto"):
         segmenter, recognizer = create_tasks(mode)
         try:
@@ -670,9 +710,15 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
     resources.callback(segmenter.close)
     resources.callback(recognizer.close)
     log_sprite = load_log() if mode == "naruto" else None
-    vanish_sound = VanishSound() if mode == "naruto" else None
-    if vanish_sound is not None:
-        resources.callback(vanish_sound.close)
+    vanish_sound = None
+    if mode == "naruto":
+        try:
+            vanish_sound = VanishSound()
+        except RuntimeError as error:
+            # Linux senza server audio (o senza pygame/ffplay): nessun blocco.
+            print(f"[Audio] {error}\n[Audio] Proseguo senza effetto sonoro.")
+        else:
+            resources.callback(vanish_sound.close)
     resources.callback(cv2.destroyAllWindows)
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, args.width, args.height)
@@ -781,7 +827,8 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                                   f"unite={joined}, vista={recognizer.preferred_view or 'full'}")
                             last_gesture_report = now
                         if start_naruto_on_join(state, joined, time.perf_counter()):
-                            vanish_sound.play()
+                            if vanish_sound is not None:
+                                vanish_sound.play()
 
                 if state.phase in ("vanishing", "naruto_vanishing"):
                     # Normal dissolve tracks the silhouette at 20 Hz; Naruto
@@ -854,7 +901,8 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                 state.phase = "naruto_vanishing" if mode == "naruto" else "vanishing"
                 state.vanish_started = time.perf_counter()
                 if mode == "naruto":
-                    vanish_sound.play()
+                    if vanish_sound is not None:
+                        vanish_sound.play()
                     log_anchor = None
                 vanished_frame = None
             elif key == ord("f"):

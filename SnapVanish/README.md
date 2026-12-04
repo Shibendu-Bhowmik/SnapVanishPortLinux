@@ -10,7 +10,7 @@ Features
 - Virtual camera: Send effects to a compatible virtual camera backend, or capture the preview window in OBS.
 - Local processing: Video effects run on your computer, without sending the webcam feed to a server.
 Requirements
-- Windows and a working webcam
+- Windows or Linux (X11 or Wayland) and a working webcam
 - Python and the packages listed in requirements.txt for source-based use
 - OBS Studio or another compatible virtual-camera backend for virtual-camera workflows
 Quick start
@@ -27,6 +27,43 @@ Launch with a specific mode
 Virtual camera / OBS
 .\AVVIA_VIRTUAL.bat
 For an OBS window-capture workflow, run AVVIA_OBS.bat, add a Window Capture source in OBS, and select the webcam preview window. If using OBS's virtual camera as the app's output, stop OBS Virtual Camera before launching this app so there is no conflict.
+Linux
+-----
+The Linux port uses V4L2 for camera capture and shell launchers instead of the `.bat` files. The app itself is identical: same gestures, effects, and models.
+
+System packages (Arch/CachyOS):
+
+    sudo pacman -S --needed python tk libgl glu libxcb ffmpeg
+
+Debian/Ubuntu:
+
+    sudo apt install python3-venv python3-tk libgl1 libglib2.0-0 libxcb-cursor0 ffmpeg
+
+Run from source. The launcher creates `.venv-linux` and installs `requirements.txt` on first use:
+
+    cd SnapVanish
+    ./AVVIA_LINUX.sh
+    ./AVVIA_LINUX.sh --mode normal
+    ./AVVIA_LINUX.sh --camera 1 --width 1280 --height 720 --fps 30
+
+Preview only, for an OBS Window Capture workflow:
+
+    ./AVVIA_OBS.sh
+
+Virtual camera through v4l2loopback:
+
+    sudo modprobe v4l2loopback video_nr=10 card_label=SnapVanish exclusive_caps=1
+    ./AVVIA_VIRTUAL.sh --virtual-device /dev/video10
+
+Then select **SnapVanish** as the camera in your video-call or streaming app. Without the module the app still runs with the local preview only.
+
+Build a standalone executable (from the repository root):
+
+    ./BUILD_LINUX.sh
+    ./SnapVanish/dist/VanishCam --mode normal
+
+The executable is self-contained: the MediaPipe models and the audio/sprite assets are embedded, so `SnapVanish/models` is no longer needed at runtime.
+
 Controls
 Key	Action
 Space	Capture the background again

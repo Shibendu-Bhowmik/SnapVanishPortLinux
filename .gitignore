@@ -1,0 +1,8 @@
+# SnapVanish runtime output and local virtual environments
+__pycache__/
+*.py[cod]
+.venv*/
+SnapVanish/.venv*/
+SnapVanish/build/
+SnapVanish/dist/
+SnapVanish/models/

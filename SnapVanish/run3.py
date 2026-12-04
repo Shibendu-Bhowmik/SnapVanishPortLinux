@@ -1,3 +1,4 @@
+import platform
 import time
 from pathlib import Path
 
@@ -44,12 +45,18 @@ def load_meme(path):
 
 
 def open_camera(index=0):
-    """Apre la webcam provando i backend Windows e attende il primo frame."""
-    backends = (
-        ("DirectShow", cv2.CAP_DSHOW),
-        ("Media Foundation", cv2.CAP_MSMF),
-        ("automatico", cv2.CAP_ANY),
-    )
+    """Apre la webcam provando i backend disponibili e attende il primo frame."""
+    if platform.system() == "Windows":
+        backends = (
+            ("DirectShow", cv2.CAP_DSHOW),
+            ("Media Foundation", cv2.CAP_MSMF),
+            ("automatico", cv2.CAP_ANY),
+        )
+    else:
+        backends = (
+            ("V4L2", cv2.CAP_V4L2),
+            ("automatico", cv2.CAP_ANY),
+        )
     attempts = []
 
     for backend_name, backend in backends:
@@ -78,7 +85,7 @@ def open_camera(index=0):
     raise RuntimeError(
         "Non riesco a ricevere immagini dalla webcam. "
         "Chiudi eventuali programmi che la stanno usando e controlla i permessi "
-        f"di Windows. Tentativi: {details}"
+        f"del sistema. Tentativi: {details}"
     )
 
 
@@ -866,23 +873,22 @@ def main():
         hand_landmarker.close()
         raise
 
+    virtual_camera = None
     try:
-        virtual_camera = pyvirtualcam.Camera(
+        options = dict(
             width=CAMERA_WIDTH,
             height=CAMERA_HEIGHT,
             fps=VIRTUAL_CAMERA_FPS,
             fmt=pyvirtualcam.PixelFormat.BGR,
-            backend="obs",
         )
+        if platform.system() == "Windows":
+            options["backend"] = "obs"
+        virtual_camera = pyvirtualcam.Camera(**options)
         print(f"[WEBCAM VIRTUALE] Attiva: {virtual_camera.device}")
     except Exception as exc:
-        cap.release()
-        face_landmarker.close()
-        hand_landmarker.close()
-        raise RuntimeError(
-            "Non riesco ad avviare OBS Virtual Camera. Chiudi OBS Studio o "
-            "disattiva la sua Virtual Camera, quindi riprova."
-        ) from exc
+        # Anteprima locale comunque utilizzabile (Linux senza v4l2loopback).
+        print(f"[WEBCAM VIRTUALE] Non disponibile: {exc}")
+        print("[WEBCAM VIRTUALE] Proseguo con la sola anteprima locale.")
 
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, CAMERA_WIDTH, CAMERA_HEIGHT)
@@ -1096,16 +1102,19 @@ def main():
             )
 
             # Lo stesso frame mostrato a schermo viene pubblicato come webcam.
-            virtual_camera.send(frame)
+            if virtual_camera is not None:
+                virtual_camera.send(frame)
             cv2.imshow(WINDOW_NAME, frame)
 
             key = cv2.waitKey(1) & 0xFF
             if key == 27 or key == ord("q"):
                 break
-            virtual_camera.sleep_until_next_frame()
+            if virtual_camera is not None:
+                virtual_camera.sleep_until_next_frame()
 
     finally:
-        virtual_camera.close()
+        if virtual_camera is not None:
+            virtual_camera.close()
         cap.release()
         cv2.destroyAllWindows()
         face_landmarker.close()
