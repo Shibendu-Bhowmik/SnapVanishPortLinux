@@ -21,12 +21,20 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 try:
+    from .goku_effect import (
+        EFFECT_SECONDS as GOKU_SECONDS, HOLD_SECONDS as GOKU_HOLD_SECONDS,
+        fingers_on_forehead, forehead_anchor, render_teleport,
+    )
     from .naruto_effect import (
         EFFECT_SECONDS, joined_hands_from_landmarks, landed_log_anchor,
         load_log, overlay_log, render_substitution, substitution_anchor,
     )
     from .vanish_sound import SOUND_PATH, VanishSound
 except ImportError:
+    from goku_effect import (
+        EFFECT_SECONDS as GOKU_SECONDS, HOLD_SECONDS as GOKU_HOLD_SECONDS,
+        fingers_on_forehead, forehead_anchor, render_teleport,
+    )
     from naruto_effect import (
         EFFECT_SECONDS, joined_hands_from_landmarks, landed_log_anchor,
         load_log, overlay_log, render_substitution, substitution_anchor,
@@ -41,6 +49,7 @@ WINDOW_NAME = "Webcam - Anteprima"
 SEGMENTER_MODEL = MODEL_DIR / "selfie_segmenter_landscape.tflite"
 GESTURE_MODEL = MODEL_DIR / "gesture_recognizer.task"
 HAND_MODEL = APP_DIR / "hand_landmarker.task"
+FACE_MODEL = APP_DIR / "face_landmarker.task"
 
 MODEL_URLS = {
     SEGMENTER_MODEL: (
@@ -58,6 +67,11 @@ CALIBRATION_SECONDS = 4.0
 BACKGROUND_SAMPLE_SECONDS = 0.55
 VANISH_SECONDS = 3.6
 GESTURE_INTERVAL_SECONDS = 0.14
+GOKU_INTERVAL_SECONDS = 0.08
+# A clean plate may not contain more than 10% of a person; an empty room
+# measures ~2%, a person in frame 15-35%. Otherwise the "vanish" would swap
+# the live body for a still photo of the same body.
+BACKGROUND_PERSON_LIMIT = 0.10
 
 
 @dataclass
@@ -78,7 +92,7 @@ def positive_fps(value: str) -> float:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Scegli Normal Vanish o Naruto Vanish per la webcam."
+        description="Scegli Normal Vanish, Naruto Vanish o Goku Vanish per la webcam."
     )
     parser.add_argument("--camera", type=int, default=0, help="Indice della webcam")
     parser.add_argument("--width", type=int, default=960, help="Larghezza video")
@@ -100,7 +114,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--virtual-device", help="Nome del dispositivo virtuale da usare")
     parser.add_argument(
-        "--mode", choices=("normal", "naruto"),
+        "--mode", choices=("normal", "naruto", "goku"),
         help="Salta il menu iniziale e avvia direttamente la modalità scelta",
     )
     parser.add_argument(
@@ -115,13 +129,14 @@ def choose_mode() -> str | None:
     """Simple keyboard/mouse menu shown before the clean camera feed."""
     title = "Scegli effetto"
     selected = [None]
-    window = np.zeros((420, 700, 3), dtype=np.uint8)
+    window = np.zeros((520, 700, 3), dtype=np.uint8)
     window[:] = (26, 29, 34)
     cv2.putText(window, "SCEGLI IL TUO VANISH", (68, 88),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.85, (236, 239, 242), 2, cv2.LINE_AA)
     buttons = (
-        ("normal", "1  NORMAL VANISH", "Segno a V  /  dissolvenza", 140),
-        ("naruto", "2  NARUTO VANISH", "Mani unite  /  tronco e fumo", 260),
+        ("normal", "1  NORMAL VANISH", "Segno a V  /  dissolvenza", 130),
+        ("naruto", "2  NARUTO VANISH", "Mani unite  /  tronco e fumo", 245),
+        ("goku", "3  GOKU VANISH", "Due dita sulla fronte  /  teletrasporto", 360),
     )
     for mode, heading, detail, top in buttons:
         cv2.rectangle(window, (65, top), (635, top + 94), (48, 54, 62), -1, cv2.LINE_AA)
@@ -147,6 +162,8 @@ def choose_mode() -> str | None:
                 selected[0] = "normal"
             elif key == ord("2"):
                 selected[0] = "naruto"
+            elif key == ord("3"):
+                selected[0] = "goku"
             elif key in (ord("q"), 27):
                 return None
             if cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
@@ -205,7 +222,7 @@ def send_virtual_frame(camera, frame: np.ndarray) -> None:
 def download_models(mode: str = "normal") -> None:
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     for destination, url in MODEL_URLS.items():
-        if mode == "naruto" and destination == GESTURE_MODEL:
+        if mode != "normal" and destination == GESTURE_MODEL:
             continue
         if destination.exists() and destination.stat().st_size > 100_000:
             continue
@@ -269,45 +286,72 @@ def open_camera(index: int, width: int, height: int) -> cv2.VideoCapture:
     return capture
 
 
-def create_tasks(mode: str = "normal") -> tuple[vision.ImageSegmenter, MultiViewGestureRecognizer | MultiViewHandLandmarker]:
+def hand_landmarker_options() -> vision.HandLandmarkerOptions:
+    return vision.HandLandmarkerOptions(
+        base_options=python.BaseOptions(model_asset_path=str(HAND_MODEL)),
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=2,
+        min_hand_detection_confidence=0.35,
+        min_hand_presence_confidence=0.35,
+        min_tracking_confidence=0.45,
+    )
+
+
+def create_tasks(
+    mode: str = "normal",
+) -> tuple[vision.ImageSegmenter, MultiViewGestureRecognizer | MultiViewHandLandmarker | GokuPoseRecognizer]:
     segmenter_options = vision.ImageSegmenterOptions(
         base_options=python.BaseOptions(model_asset_path=str(SEGMENTER_MODEL)),
         running_mode=vision.RunningMode.VIDEO,
         output_confidence_masks=True,
         output_category_mask=False,
     )
-    if mode == "naruto":
-        if not HAND_MODEL.is_file():
-            raise RuntimeError(f"Modello delle mani non trovato: {HAND_MODEL}")
-        options = vision.HandLandmarkerOptions(
-            base_options=python.BaseOptions(model_asset_path=str(HAND_MODEL)),
-            running_mode=vision.RunningMode.VIDEO,
-            num_hands=2,
-            min_hand_detection_confidence=0.35,
-            min_hand_presence_confidence=0.35,
-            min_tracking_confidence=0.45,
-        )
-        task_class = vision.HandLandmarker
-        wrapper_class = MultiViewHandLandmarker
-    else:
-        classifier_options = mp.tasks.components.processors.ClassifierOptions(
-            score_threshold=0.55,
-            category_allowlist=["Victory"],
-        )
-        options = vision.GestureRecognizerOptions(
-            base_options=python.BaseOptions(model_asset_path=str(GESTURE_MODEL)),
-            running_mode=vision.RunningMode.VIDEO,
-            num_hands=2,
-            min_hand_detection_confidence=0.35,
-            min_hand_presence_confidence=0.35,
-            min_tracking_confidence=0.5,
-            canned_gesture_classifier_options=classifier_options,
-        )
-        task_class = vision.GestureRecognizer
-        wrapper_class = MultiViewGestureRecognizer
+    if mode in ("naruto", "goku") and not HAND_MODEL.is_file():
+        raise RuntimeError(f"Modello delle mani non trovato: {HAND_MODEL}")
 
     segmenter = vision.ImageSegmenter.create_from_options(segmenter_options)
     try:
+        if mode == "goku":
+            if not FACE_MODEL.is_file():
+                raise RuntimeError(f"Modello del volto non trovato: {FACE_MODEL}")
+            hands = vision.HandLandmarker.create_from_options(hand_landmarker_options())
+            try:
+                face = vision.FaceLandmarker.create_from_options(
+                    vision.FaceLandmarkerOptions(
+                        base_options=python.BaseOptions(model_asset_path=str(FACE_MODEL)),
+                        running_mode=vision.RunningMode.VIDEO,
+                        num_faces=1,
+                        min_face_detection_confidence=0.4,
+                        min_face_presence_confidence=0.4,
+                        min_tracking_confidence=0.4,
+                    )
+                )
+            except Exception:
+                hands.close()
+                raise
+            return segmenter, GokuPoseRecognizer(hands, face)
+
+        if mode == "naruto":
+            options = hand_landmarker_options()
+            task_class = vision.HandLandmarker
+            wrapper_class = MultiViewHandLandmarker
+        else:
+            classifier_options = mp.tasks.components.processors.ClassifierOptions(
+                score_threshold=0.55,
+                category_allowlist=["Victory"],
+            )
+            options = vision.GestureRecognizerOptions(
+                base_options=python.BaseOptions(model_asset_path=str(GESTURE_MODEL)),
+                running_mode=vision.RunningMode.VIDEO,
+                num_hands=2,
+                min_hand_detection_confidence=0.35,
+                min_hand_presence_confidence=0.35,
+                min_tracking_confidence=0.5,
+                canned_gesture_classifier_options=classifier_options,
+            )
+            task_class = vision.GestureRecognizer
+            wrapper_class = MultiViewGestureRecognizer
+
         primary = task_class.create_from_options(options)
         try:
             alternate = task_class.create_from_options(
@@ -316,10 +360,10 @@ def create_tasks(mode: str = "normal") -> tuple[vision.ImageSegmenter, MultiView
         except Exception:
             primary.close()
             raise
+        return segmenter, wrapper_class(primary, alternate)
     except Exception:
         segmenter.close()
         raise
-    return segmenter, wrapper_class(primary, alternate)
 
 
 def smoothstep(edge0: float, edge1: float, values: np.ndarray) -> np.ndarray:
@@ -364,6 +408,31 @@ def person_mask(
     resized = cv2.resize(raw, (width, height), interpolation=cv2.INTER_LINEAR)
     resized = cv2.GaussianBlur(resized, (0, 0), sigmaX=2.2, sigmaY=2.2)
     return np.clip((resized - 0.12) / 0.68, 0.0, 1.0)
+
+
+def background_person_coverage(
+    segmenter: vision.ImageSegmenter,
+    image: mp.Image,
+    timestamp_ms: int,
+    width: int,
+    height: int,
+) -> float:
+    """Fraction of the frame covered by a person (0.0 for an empty room)."""
+    return float((person_mask(segmenter, image, timestamp_ms, width, height) > 0.5).mean())
+
+
+def background_has_person(
+    segmenter: vision.ImageSegmenter,
+    frame: np.ndarray,
+    timestamp_ms: int,
+) -> bool:
+    """True when the captured clean plate still contains a person."""
+    height, width = frame.shape[:2]
+    image = mp.Image(
+        image_format=mp.ImageFormat.SRGB,
+        data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+    )
+    return background_person_coverage(segmenter, image, timestamp_ms, width, height) > BACKGROUND_PERSON_LIMIT
 
 
 def alpha_composite(person: np.ndarray, background: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -627,6 +696,74 @@ class MultiViewHandLandmarker:
             self.alternate.close()
 
 
+def detect_goku_pose(
+    face_landmarks,
+    hand_landmarks,
+    width: int,
+    height: int,
+) -> bool:
+    """Two extended fingers resting on a visible forehead."""
+    faces = face_landmarks or []
+    if not faces:
+        return False
+    anchor = forehead_anchor(faces[0], width, height)
+    if anchor is None:
+        return False
+    forehead, face_size = anchor
+    for hand in hand_landmarks or []:
+        if len(hand) != 21:
+            continue
+        points = np.array([(point.x * width, point.y * height, 0.0) for point in hand])
+        if victory_landmark_score(points) < 0.62:
+            continue
+        if fingers_on_forehead(points[[8, 12], :2], forehead, face_size):
+            return True
+    return False
+
+
+class GokuPoseRecognizer:
+    """Face and hand landmarks, with hold timing for the forehead pose."""
+
+    def __init__(self, hands, face):
+        self.hands = hands
+        self.face = face
+        self.pose_since: float | None = None
+        self.last_pose = False
+        self.holding = False
+
+    def recognize_pose(self, image: mp.Image, timestamp_ms: int, now: float) -> bool:
+        hand_result = self.hands.detect_for_video(image, timestamp_ms)
+        face_result = self.face.detect_for_video(image, timestamp_ms)
+        pose = detect_goku_pose(
+            face_result.face_landmarks, hand_result.hand_landmarks,
+            image.width, image.height,
+        )
+        self.last_pose = pose
+        if not pose:
+            self.pose_since = None
+            self.holding = False
+            return False
+        if self.pose_since is None:
+            self.pose_since = now
+        self.holding = now - self.pose_since >= GOKU_HOLD_SECONDS
+        return self.holding
+
+    def close(self) -> None:
+        try:
+            self.hands.close()
+        finally:
+            self.face.close()
+
+
+def start_goku_on_pose(state: AppState, holding: bool, now: float) -> bool:
+    """Start the teleport only once the forehead pose has been held."""
+    if state.phase == "ready" and holding:
+        state.phase = "goku_vanishing"
+        state.vanish_started = now
+        return True
+    return False
+
+
 def recognize_gesture(
     recognizer: MultiViewGestureRecognizer,
     image: mp.Image,
@@ -670,7 +807,7 @@ def audio_decoder_available() -> bool:
 
 def self_test() -> int:
     """Check bundled resources and model initialization without opening a webcam."""
-    required = (SEGMENTER_MODEL, GESTURE_MODEL, HAND_MODEL, SOUND_PATH)
+    required = (SEGMENTER_MODEL, GESTURE_MODEL, HAND_MODEL, FACE_MODEL, SOUND_PATH)
     missing = [path.name for path in required if not path.is_file()]
     if missing:
         raise RuntimeError(f"Risorse mancanti: {', '.join(missing)}")
@@ -680,7 +817,7 @@ def self_test() -> int:
             "Nessun decoder audio per vanish.MP3: installa pygame con il mixer "
             "oppure ffmpeg (comando ffplay)."
         )
-    for mode in ("normal", "naruto"):
+    for mode in ("normal", "naruto", "goku"):
         segmenter, recognizer = create_tasks(mode)
         try:
             recognizer.close()
@@ -711,7 +848,7 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
     resources.callback(recognizer.close)
     log_sprite = load_log() if mode == "naruto" else None
     vanish_sound = None
-    if mode == "naruto":
+    if mode in ("naruto", "goku"):
         try:
             vanish_sound = VanishSound()
         except RuntimeError as error:
@@ -772,19 +909,33 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                 elapsed = now - state.calibration_started
                 remaining = max(0, int(np.ceil(CALIBRATION_SECONDS - elapsed)))
                 if remaining != calibration_remaining:
-                    print(f"[Webcam] Acquisizione sfondo: {remaining} secondi.")
+                    print(
+                        f"[Webcam] Acquisizione sfondo: {remaining} secondi. "
+                        "Esci dall'inquadratura."
+                    )
                     calibration_remaining = remaining
                 if elapsed >= CALIBRATION_SECONDS - BACKGROUND_SAMPLE_SECONDS:
                     background_samples.append(camera_frame.copy())
                 if elapsed >= CALIBRATION_SECONDS:
                     if background_samples:
                         stack = np.stack(background_samples[-18:], axis=0)
-                        background = np.median(stack, axis=0).astype(np.uint8)
+                        candidate = np.median(stack, axis=0).astype(np.uint8)
                     else:
-                        background = camera_frame.copy()
+                        candidate = camera_frame.copy()
                     background_samples.clear()
-                    state.phase = "ready"
-                    print("[Webcam] Sfondo pronto. Puoi rientrare nell'inquadratura.")
+                    if background_has_person(segmenter, candidate, elapsed_ms):
+                        # A plate with a person in it would freeze the live body
+                        # into a still photo instead of making it vanish.
+                        state.calibration_started = now
+                        calibration_remaining = None
+                        print(
+                            "[Webcam] Sei ancora nell'inquadratura: esci e resto "
+                            "in attesa di uno sfondo pulito."
+                        )
+                    else:
+                        background = candidate
+                        state.phase = "ready"
+                        print("[Webcam] Sfondo pronto. Puoi rientrare nell'inquadratura.")
                 display = camera_frame
 
             elif background is None:
@@ -802,11 +953,12 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
 
             else:
                 mask = last_mask
-                if (
-                    state.phase == "ready"
-                    and now - state.last_gesture_check >=
-                    (0.08 if mode == "naruto" else GESTURE_INTERVAL_SECONDS)
-                ):
+                interval = (
+                    GOKU_INTERVAL_SECONDS if mode == "goku"
+                    else 0.08 if mode == "naruto"
+                    else GESTURE_INTERVAL_SECONDS
+                )
+                if state.phase == "ready" and now - state.last_gesture_check >= interval:
                     state.last_gesture_check = now
                     rgb = cv2.cvtColor(camera_frame, cv2.COLOR_BGR2RGB)
                     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -820,7 +972,7 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                             )
                             last_gesture_report = now
                         start_vanish_on_gesture(state, name, score, now)
-                    else:
+                    elif mode == "naruto":
                         joined = recognizer.recognize_joined_hands(mp_image, elapsed_ms)
                         if args.gesture_debug and now - last_gesture_report >= 1.0:
                             print(f"[Mani] rilevate={recognizer.last_hand_count}, "
@@ -829,12 +981,21 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                         if start_naruto_on_join(state, joined, time.perf_counter()):
                             if vanish_sound is not None:
                                 vanish_sound.play()
+                    else:
+                        holding = recognizer.recognize_pose(mp_image, elapsed_ms, now)
+                        if args.gesture_debug and now - last_gesture_report >= 1.0:
+                            print(f"[Goku] due dita sulla fronte={recognizer.last_pose}, "
+                                  f"posa mantenuta={holding}")
+                            last_gesture_report = now
+                        if start_goku_on_pose(state, holding, time.perf_counter()):
+                            if vanish_sound is not None:
+                                vanish_sound.play()
 
-                if state.phase in ("vanishing", "naruto_vanishing"):
-                    # Normal dissolve tracks the silhouette at 20 Hz; Naruto
+                if state.phase in ("vanishing", "naruto_vanishing", "goku_vanishing"):
+                    # Normal and Goku track the silhouette at 20 Hz; Naruto
                     # needs it only while the person is still visible.
                     needs_mask = (
-                        (mode == "normal" and (mask is None or now - last_mask_at >= 0.05))
+                        (mode in ("normal", "goku") and (mask is None or now - last_mask_at >= 0.05))
                         or (mode == "naruto" and (log_anchor is None or now - state.vanish_started < 0.13))
                     )
                     if needs_mask:
@@ -847,7 +1008,21 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                     if mode == "naruto" and log_anchor is None:
                         log_anchor = substitution_anchor(mask)
 
-                if mode == "naruto" and state.phase == "naruto_vanishing":
+                if mode == "goku" and state.phase == "goku_vanishing":
+                    progress = 0.0
+                    if state.vanish_started is not None:
+                        progress = min(
+                            1.0,
+                            max(0.0, (time.perf_counter() - state.vanish_started) / GOKU_SECONDS),
+                        )
+                    display = (
+                        render_teleport(camera_frame, background, mask, progress)
+                        if mask is not None else camera_frame
+                    )
+                    if progress >= 1.0:
+                        state.phase = "vanished"
+                        vanished_frame = display
+                elif mode == "naruto" and state.phase == "naruto_vanishing":
                     age = max(0.04, time.perf_counter() - state.vanish_started)
                     display = render_substitution(
                         camera_frame, background, mask, log_sprite, log_anchor, age, log_cache
@@ -898,12 +1073,15 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                     last_mask = None
                     last_mask_at = float("-inf")
             elif key == ord("v") and background is not None:
-                state.phase = "naruto_vanishing" if mode == "naruto" else "vanishing"
+                state.phase = {
+                    "naruto": "naruto_vanishing", "goku": "goku_vanishing",
+                }.get(mode, "vanishing")
                 state.vanish_started = time.perf_counter()
-                if mode == "naruto":
+                if mode in ("naruto", "goku"):
                     if vanish_sound is not None:
                         vanish_sound.play()
-                    log_anchor = None
+                    if mode == "naruto":
+                        log_anchor = None
                 vanished_frame = None
             elif key == ord("f"):
                 state.fullscreen = not state.fullscreen

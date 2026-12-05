@@ -7,6 +7,7 @@ from PyInstaller.utils.hooks import collect_dynamic_libs
 root = Path(SPECPATH).resolve()
 resources = [
     (root / "hand_landmarker.task", "."),
+    (root / "face_landmarker.task", "."),
     (root / "models" / "gesture_recognizer.task", "models"),
     (root / "models" / "selfie_segmenter_landscape.tflite", "models"),
     (root / "assets" / "substitution_log.png", "assets"),

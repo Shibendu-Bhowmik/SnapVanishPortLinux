@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SnapVanish
+GenericName=Webcam Vanish Effects
+Comment=Disappear on camera. Reappear on cue.
+Exec=/home/shibi/Documents/GitHub/SnapVanishPortLinux/SnapVanish/dist/VanishCam
+Path=/home/shibi/Documents/GitHub/SnapVanishPortLinux/SnapVanish
+Icon=camera-web
+Terminal=true
+Categories=AudioVideo;Video;
+StartupNotify=true

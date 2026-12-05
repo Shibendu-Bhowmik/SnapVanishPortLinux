@@ -1,0 +1,112 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+
+from local_app import vanish_cam as app
+from goku_effect import fingers_on_forehead, forehead_anchor, render_teleport
+from test_vanish_cam import hand_points
+
+WIDTH, HEIGHT = 640, 480
+
+
+def face_at(forehead, chin):
+    points = [SimpleNamespace(x=forehead[0] / WIDTH, y=forehead[1] / HEIGHT)
+              for _ in range(468)]
+    points[10] = SimpleNamespace(x=forehead[0] / WIDTH, y=forehead[1] / HEIGHT)
+    points[152] = SimpleNamespace(x=chin[0] / WIDTH, y=chin[1] / HEIGHT)
+    return points
+
+
+def normalized(points):
+    return [SimpleNamespace(x=float(x) / WIDTH, y=float(y) / HEIGHT, z=0.0)
+            for x, y, _ in points]
+
+
+def hand_with_tips_at(tips_center, fingers=(True, True, False, False), scale=40.0):
+    points = hand_points(fingers) * scale
+    target = np.array((tips_center[0], tips_center[1], 0.0), dtype=float)
+    points += target - points[[8, 12]].mean(axis=0)
+    return points
+
+
+class ForeheadPoseTests(unittest.TestCase):
+    def test_anchor_requires_a_plausible_face(self):
+        forehead, size = forehead_anchor(face_at((320, 120), (320, 320)), WIDTH, HEIGHT)
+        np.testing.assert_allclose(forehead, (320, 120))
+        self.assertAlmostEqual(size, 200, delta=1)
+        self.assertIsNone(forehead_anchor([], WIDTH, HEIGHT))
+        self.assertIsNone(forehead_anchor(face_at((320, 120), (320, 121)), WIDTH, HEIGHT))
+
+    def test_fingertips_must_sit_on_the_forehead(self):
+        forehead, size = forehead_anchor(face_at((320, 120), (320, 320)), WIDTH, HEIGHT)
+        self.assertTrue(fingers_on_forehead([(314, 118), (330, 122)], forehead, size))
+        self.assertFalse(fingers_on_forehead([(314, 300), (330, 310)], forehead, size))
+        self.assertFalse(fingers_on_forehead([(314, 118)], forehead, size))
+
+    def test_two_fingers_on_forehead_are_recognised(self):
+        face = face_at((320, 120), (320, 320))
+        hand = hand_with_tips_at((318, 118))
+        self.assertTrue(app.detect_goku_pose([face], [normalized(hand)], WIDTH, HEIGHT))
+
+    def test_fist_or_low_hand_does_not_trigger(self):
+        face = face_at((320, 120), (320, 320))
+        fist = hand_with_tips_at((318, 118), fingers=(False, False, False, False))
+        self.assertFalse(app.detect_goku_pose([face], [normalized(fist)], WIDTH, HEIGHT))
+        low = hand_with_tips_at((318, 390))
+        self.assertFalse(app.detect_goku_pose([face], [normalized(low)], WIDTH, HEIGHT))
+        self.assertFalse(app.detect_goku_pose([], [normalized(hand_with_tips_at((318, 118)))],
+                                              WIDTH, HEIGHT))
+
+
+class HoldTests(unittest.TestCase):
+    def test_pose_must_be_held(self):
+        state = app.AppState(phase="ready")
+        self.assertFalse(app.start_goku_on_pose(state, False, 1.0))
+        self.assertEqual(state.phase, "ready")
+        self.assertTrue(app.start_goku_on_pose(state, True, 1.0))
+        self.assertEqual(state.phase, "goku_vanishing")
+
+    def test_recognizer_waits_for_the_hold_window(self):
+        face = face_at((320, 120), (320, 320))
+        hand = normalized(hand_with_tips_at((318, 118)))
+        hands, faces = Mock(), Mock()
+        hands.detect_for_video.return_value = SimpleNamespace(hand_landmarks=[hand])
+        faces.detect_for_video.return_value = SimpleNamespace(face_landmarks=[face])
+        recognizer = app.GokuPoseRecognizer(hands, faces)
+        image = app.mp.Image(image_format=app.mp.ImageFormat.SRGB,
+                             data=np.zeros((HEIGHT, WIDTH, 3), np.uint8))
+        self.assertFalse(recognizer.recognize_pose(image, 0, now=0.0))
+        self.assertFalse(recognizer.recognize_pose(image, 40, now=0.2))
+        self.assertTrue(recognizer.recognize_pose(image, 80, now=0.3))
+        recognizer.close()
+        hands.close.assert_called_once()
+        faces.close.assert_called_once()
+
+
+class TeleportTests(unittest.TestCase):
+    def test_animation_leaves_the_clean_background(self):
+        frame = np.full((120, 160, 3), 200, np.uint8)
+        background = np.full_like(frame, 20)
+        mask = np.zeros((120, 160), np.float32)
+        mask[30:110, 50:110] = 1.0
+        early = render_teleport(frame, background, mask, 0.02)
+        middle = render_teleport(frame, background, mask, 0.5)
+        final = render_teleport(frame, background, mask, 1.0)
+        self.assertTrue(np.any(middle != frame))
+        self.assertTrue(np.any(middle != background))
+        self.assertTrue(np.any(early != background))
+        np.testing.assert_array_equal(final, background)
+
+    def test_empty_mask_falls_back_to_the_background(self):
+        frame = np.full((60, 80, 3), 90, np.uint8)
+        background = np.full_like(frame, 15)
+        np.testing.assert_array_equal(
+            render_teleport(frame, background, np.zeros((60, 80), np.float32), 0.4),
+            background,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

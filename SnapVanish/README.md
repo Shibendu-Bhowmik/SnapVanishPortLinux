@@ -18,7 +18,7 @@ Clone the repository and launch the local menu:
 git clone https://github.com/ATLURI0001/SnapVanish.git
 cd SnapVanish
 .\AVVIA_LOCALE.bat
-Choose a mode in the startup menu. For background capture, step out of the camera frame for approximately four seconds, then step back in.
+Choose a mode in the startup menu. For background capture, step out of the camera frame for approximately four seconds, then step back in. SnapVanish keeps waiting until the captured background is actually empty, so a still photo of you can never be used as the clean plate.
 Launch with a specific mode
 .\AVVIA_LOCALE.bat --mode normal
 .\AVVIA_LOCALE.bat --mode particles
@@ -44,6 +44,8 @@ Run from source. The launcher creates `.venv-linux` and installs `requirements.t
     cd SnapVanish
     ./AVVIA_LINUX.sh
     ./AVVIA_LINUX.sh --mode normal
+    ./AVVIA_LINUX.sh --mode naruto
+    ./AVVIA_LINUX.sh --mode goku
     ./AVVIA_LINUX.sh --camera 1 --width 1280 --height 720 --fps 30
 
 Preview only, for an OBS Window Capture workflow:
@@ -67,8 +69,8 @@ The executable is self-contained: the MediaPipe models and the audio/sprite asse
 Controls
 Key	Action
 Space	Capture the background again
-V	Trigger an effect manually, except in Goku mode
-R	Reappear, except in Goku mode
+V	Trigger an effect manually (every mode)
+R	Reappear after vanishing
 F	Toggle fullscreen
 Q or Esc	Exit and release camera devices
 
