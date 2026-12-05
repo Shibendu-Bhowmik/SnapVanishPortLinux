@@ -1,12 +1,15 @@
 import unittest
+from contextlib import ExitStack
+from itertools import chain, repeat
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from local_app import vanish_cam as app
 from goku_effect import fingers_on_forehead, forehead_anchor, render_teleport
 from test_vanish_cam import hand_points
+from test_video_output import arguments
 
 WIDTH, HEIGHT = 640, 480
 
@@ -50,6 +53,11 @@ class ForeheadPoseTests(unittest.TestCase):
         hand = hand_with_tips_at((318, 118))
         self.assertTrue(app.detect_goku_pose([face], [normalized(hand)], WIDTH, HEIGHT))
 
+    def test_fingertips_slightly_low_and_wide_still_fire(self):
+        face = face_at((320, 120), (320, 320))  # face height 200 px
+        hand = hand_with_tips_at((380, 210))    # 0.54 * height away, 0.45 below
+        self.assertTrue(app.detect_goku_pose([face], [normalized(hand)], WIDTH, HEIGHT))
+
     def test_fist_or_low_hand_does_not_trigger(self):
         face = face_at((320, 120), (320, 320))
         fist = hand_with_tips_at((318, 118), fingers=(False, False, False, False))
@@ -84,6 +92,24 @@ class HoldTests(unittest.TestCase):
         hands.close.assert_called_once()
         faces.close.assert_called_once()
 
+    def test_forehead_anchor_survives_a_brief_face_loss(self):
+        face = face_at((320, 120), (320, 320))
+        hand = normalized(hand_with_tips_at((318, 118)))
+        hands, faces = Mock(), Mock()
+        hands.detect_for_video.return_value = SimpleNamespace(hand_landmarks=[hand])
+        faces.detect_for_video.side_effect = [
+            SimpleNamespace(face_landmarks=[face]),
+            SimpleNamespace(face_landmarks=[]),
+            SimpleNamespace(face_landmarks=[]),
+        ]
+        recognizer = app.GokuPoseRecognizer(hands, faces)
+        image = app.mp.Image(image_format=app.mp.ImageFormat.SRGB,
+                             data=np.zeros((HEIGHT, WIDTH, 3), np.uint8))
+        self.assertFalse(recognizer.recognize_pose(image, 0, now=0.0))
+        self.assertFalse(recognizer.recognize_pose(image, 40, now=0.10))
+        self.assertTrue(recognizer.last_pose)  # face hidden, anchor remembered
+        self.assertTrue(recognizer.recognize_pose(image, 80, now=0.30))
+
 
 class TeleportTests(unittest.TestCase):
     def test_animation_leaves_the_clean_background(self):
@@ -106,6 +132,41 @@ class TeleportTests(unittest.TestCase):
             render_teleport(frame, background, np.zeros((60, 80), np.float32), 0.4),
             background,
         )
+
+
+class GokuVideoLoopTests(unittest.TestCase):
+    def test_pose_triggers_the_teleport_on_preview_and_virtual_camera(self):
+        frames = [np.full((80, 120, 3), 20 + 4 * index, np.uint8) for index in range(40)]
+        capture = Mock()
+        capture.read.side_effect = [(True, frame) for frame in frames]
+        segmenter, recognizer = Mock(), Mock()
+        recognizer.recognize_pose.return_value = True
+        virtual = Mock(width=120, height=80)
+        preview = []
+        ticks = iter(range(400))
+        with ExitStack() as mocks:
+            mocks.enter_context(patch.object(app, "parse_args", return_value=arguments(mode="goku")))
+            mocks.enter_context(patch.object(app, "download_models"))
+            mocks.enter_context(patch.object(app, "open_camera", return_value=capture))
+            mocks.enter_context(patch.object(app, "create_tasks", return_value=(segmenter, recognizer)))
+            mocks.enter_context(patch.object(app, "VanishSound", return_value=Mock()))
+            mocks.enter_context(patch.object(app, "open_virtual_camera", return_value=virtual))
+            mocks.enter_context(patch.object(app, "person_mask", return_value=np.ones((80, 120), np.float32)))
+            mocks.enter_context(patch.object(app, "background_person_coverage", return_value=0.0))
+            mocks.enter_context(patch.object(app.time, "perf_counter",
+                                             side_effect=lambda: next(ticks) * 0.5))
+            mocks.enter_context(patch.object(app.cv2, "namedWindow"))
+            mocks.enter_context(patch.object(app.cv2, "resizeWindow"))
+            mocks.enter_context(patch.object(app.cv2, "destroyAllWindows"))
+            mocks.enter_context(patch.object(
+                app.cv2, "imshow", side_effect=lambda name, frame: preview.append(frame.copy())))
+            keys = chain(repeat(0, 39), [ord("q")])  # quit at the last frame
+            mocks.enter_context(patch.object(app.cv2, "waitKey", side_effect=lambda *_: next(keys)))
+            mocks.enter_context(patch("builtins.print"))
+            self.assertEqual(app.run(), 0)
+        recognizer.recognize_pose.assert_called()
+        self.assertTrue(any(np.any(shown != frames[index])
+                            for index, shown in enumerate(preview)))
 
 
 if __name__ == "__main__":

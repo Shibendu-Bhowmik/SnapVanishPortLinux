@@ -62,7 +62,8 @@ class VirtualCameraTests(unittest.TestCase):
 
 
 class VideoLoopTests(unittest.TestCase):
-    def run_mock_video(self, send_error=None, gesture=("No_Hand", 0.0), coverage=0.0):
+    def run_mock_video(self, send_error=None, gesture=("No_Hand", 0.0), coverage=0.0,
+                       plate=None):
         capture = Mock()
         frames = [np.full((24, 40, 3), color, np.uint8) for color in (10, 40, 80, 120, 160)]
         capture.read.side_effect = [(True, frame) for frame in frames]
@@ -78,6 +79,8 @@ class VideoLoopTests(unittest.TestCase):
             opening = mocks.enter_context(patch.object(app, "open_virtual_camera", return_value=camera))
             mocks.enter_context(patch.object(app, "person_mask", return_value=np.ones((24, 40), np.float32)))
             mocks.enter_context(patch.object(app, "background_person_coverage", return_value=coverage))
+            if plate is not None:
+                mocks.enter_context(patch.object(app, "build_clean_plate", return_value=plate))
             mocks.enter_context(patch.object(app, "recognize_gesture", return_value=gesture))
             times = (0, 0, 0.1, 4.1, 4.3, 4.35, 5.0, 5.02, 8.2, 8.23)
             mocks.enter_context(patch.object(app.time, "perf_counter", side_effect=times))
@@ -112,11 +115,12 @@ class VideoLoopTests(unittest.TestCase):
         np.testing.assert_array_equal(displayed[2], frames[2])  # Pronto.
         np.testing.assert_array_equal(displayed[4], frames[1])  # Sparito: solo sfondo.
 
-    def test_calibration_refuses_a_background_with_a_person_in_it(self):
-        # A dirty plate would freeze the live body instead of making it vanish.
-        frames, _, displayed = self.run_mock_video(gesture=("Victory", 0.9), coverage=0.8)
-        for shown, live in zip(displayed, frames):
-            np.testing.assert_array_equal(shown, live)
+    def test_calibration_rebuilds_a_background_when_a_person_is_in_frame(self):
+        # Waiting for an empty room forever made the app unusable; the plate is
+        # rebuilt behind the person instead of freezing the live body.
+        plate = np.full((24, 40, 3), 7, np.uint8)
+        _, _, displayed = self.run_mock_video(coverage=0.8, plate=plate)
+        self.assertTrue(np.array_equal(displayed[-1], plate))
 
     def test_first_gesture_starts_dissolve_in_preview_and_virtual_output(self):
         frames, camera, displayed = self.run_mock_video(gesture=("Victory", 0.9))

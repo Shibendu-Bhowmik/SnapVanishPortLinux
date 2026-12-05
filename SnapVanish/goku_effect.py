@@ -14,7 +14,14 @@ import cv2
 import numpy as np
 
 EFFECT_SECONDS = 1.5
-HOLD_SECONDS = 0.28
+HOLD_SECONDS = 0.22
+MIN_FINGER_SCORE = 0.50
+# Distances are fractions of the face height (forehead to chin). The pose is
+# held slightly below the hairline and the fingertips are often partly hidden
+# against the skin, so the window is deliberately forgiving.
+FOREHEAD_REACH = 0.75
+FOREHEAD_DROP = 0.55
+FINGER_SPREAD = 1.05
 
 FOREHEAD = 10
 CHIN = 152
@@ -43,11 +50,11 @@ def fingers_on_forehead(tips, forehead, face_height: float) -> bool:
     if tips.shape != (2, 2) or not np.isfinite(tips).all():
         return False
     center = tips.mean(axis=0)
-    if float(np.linalg.norm(center - forehead)) > face_height * 0.55:
+    if float(np.linalg.norm(center - forehead)) > face_height * FOREHEAD_REACH:
         return False
-    if float(center[1]) > float(forehead[1]) + face_height * 0.38:
+    if float(center[1]) > float(forehead[1]) + face_height * FOREHEAD_DROP:
         return False
-    return float(np.linalg.norm(tips[0] - tips[1])) < face_height * 0.85
+    return float(np.linalg.norm(tips[0] - tips[1])) < face_height * FINGER_SPREAD
 
 
 def _blend(person: np.ndarray, background: np.ndarray, alpha: np.ndarray) -> np.ndarray:

@@ -23,7 +23,8 @@ from mediapipe.tasks.python import vision
 try:
     from .goku_effect import (
         EFFECT_SECONDS as GOKU_SECONDS, HOLD_SECONDS as GOKU_HOLD_SECONDS,
-        fingers_on_forehead, forehead_anchor, render_teleport,
+        MIN_FINGER_SCORE as GOKU_FINGER_SCORE, fingers_on_forehead,
+        forehead_anchor, render_teleport,
     )
     from .naruto_effect import (
         EFFECT_SECONDS, joined_hands_from_landmarks, landed_log_anchor,
@@ -33,7 +34,8 @@ try:
 except ImportError:
     from goku_effect import (
         EFFECT_SECONDS as GOKU_SECONDS, HOLD_SECONDS as GOKU_HOLD_SECONDS,
-        fingers_on_forehead, forehead_anchor, render_teleport,
+        MIN_FINGER_SCORE as GOKU_FINGER_SCORE, fingers_on_forehead,
+        forehead_anchor, render_teleport,
     )
     from naruto_effect import (
         EFFECT_SECONDS, joined_hands_from_landmarks, landed_log_anchor,
@@ -68,6 +70,7 @@ BACKGROUND_SAMPLE_SECONDS = 0.55
 VANISH_SECONDS = 3.6
 GESTURE_INTERVAL_SECONDS = 0.14
 GOKU_INTERVAL_SECONDS = 0.08
+GOKU_ANCHOR_MEMORY_SECONDS = 2.0
 # A clean plate may not contain more than 10% of a person; an empty room
 # measures ~2%, a person in frame 15-35%. Otherwise the "vanish" would swap
 # the live body for a still photo of the same body.
@@ -421,6 +424,20 @@ def background_person_coverage(
     return float((person_mask(segmenter, image, timestamp_ms, width, height) > 0.5).mean())
 
 
+def build_clean_plate(frame: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Rebuild the room behind a person who is still in frame.
+
+    Used when the 4 second capture still contains someone: inpainting the
+    silhouette keeps the vanish working (and never freezes the live body into
+    a still photo) even without stepping out of the frame.
+    """
+    binary = (mask > 0.45).astype(np.uint8) * 255
+    if not binary.any():
+        return frame.copy()
+    binary = cv2.dilate(binary, np.ones((9, 9), np.uint8), iterations=2)
+    return cv2.inpaint(frame, binary, 7, cv2.INPAINT_TELEA)
+
+
 def background_has_person(
     segmenter: vision.ImageSegmenter,
     frame: np.ndarray,
@@ -696,6 +713,25 @@ class MultiViewHandLandmarker:
             self.alternate.close()
 
 
+def pose_at_anchor(
+    hand_landmarks,
+    forehead,
+    face_size: float,
+    width: int,
+    height: int,
+) -> bool:
+    """Two extended fingers resting on the forehead at a known anchor."""
+    for hand in hand_landmarks or []:
+        if len(hand) != 21:
+            continue
+        points = np.array([(point.x * width, point.y * height, 0.0) for point in hand])
+        if victory_landmark_score(points) < GOKU_FINGER_SCORE:
+            continue
+        if fingers_on_forehead(points[[8, 12], :2], forehead, face_size):
+            return True
+    return False
+
+
 def detect_goku_pose(
     face_landmarks,
     hand_landmarks,
@@ -709,16 +745,7 @@ def detect_goku_pose(
     anchor = forehead_anchor(faces[0], width, height)
     if anchor is None:
         return False
-    forehead, face_size = anchor
-    for hand in hand_landmarks or []:
-        if len(hand) != 21:
-            continue
-        points = np.array([(point.x * width, point.y * height, 0.0) for point in hand])
-        if victory_landmark_score(points) < 0.62:
-            continue
-        if fingers_on_forehead(points[[8, 12], :2], forehead, face_size):
-            return True
-    return False
+    return pose_at_anchor(hand_landmarks, anchor[0], anchor[1], width, height)
 
 
 class GokuPoseRecognizer:
@@ -730,14 +757,27 @@ class GokuPoseRecognizer:
         self.pose_since: float | None = None
         self.last_pose = False
         self.holding = False
+        self.last_anchor = None
+        self.anchor_seen_at = float("-inf")
 
     def recognize_pose(self, image: mp.Image, timestamp_ms: int, now: float) -> bool:
         hand_result = self.hands.detect_for_video(image, timestamp_ms)
         face_result = self.face.detect_for_video(image, timestamp_ms)
-        pose = detect_goku_pose(
-            face_result.face_landmarks, hand_result.hand_landmarks,
-            image.width, image.height,
-        )
+        faces = face_result.face_landmarks or []
+        anchor = forehead_anchor(faces[0], image.width, image.height) if faces else None
+        if anchor is not None:
+            self.last_anchor = anchor
+            self.anchor_seen_at = now
+        elif now - self.anchor_seen_at > GOKU_ANCHOR_MEMORY_SECONDS:
+            # The hand covering the forehead can hide the face for a moment;
+            # keep the last forehead long enough to survive that.
+            self.last_anchor = None
+        pose = False
+        if self.last_anchor is not None:
+            pose = pose_at_anchor(
+                hand_result.hand_landmarks, self.last_anchor[0], self.last_anchor[1],
+                image.width, image.height,
+            )
         self.last_pose = pose
         if not pose:
             self.pose_since = None
@@ -925,12 +965,21 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                     background_samples.clear()
                     if background_has_person(segmenter, candidate, elapsed_ms):
                         # A plate with a person in it would freeze the live body
-                        # into a still photo instead of making it vanish.
-                        state.calibration_started = now
-                        calibration_remaining = None
+                        # into a still photo, so rebuild the room behind them
+                        # instead of waiting forever for an empty frame.
+                        probe = mp.Image(
+                            image_format=mp.ImageFormat.SRGB,
+                            data=cv2.cvtColor(candidate, cv2.COLOR_BGR2RGB),
+                        )
+                        plate_mask = person_mask(
+                            segmenter, probe, elapsed_ms + 1, width, height
+                        )
+                        background = build_clean_plate(candidate, plate_mask)
+                        state.phase = "ready"
                         print(
-                            "[Webcam] Sei ancora nell'inquadratura: esci e resto "
-                            "in attesa di uno sfondo pulito."
+                            "[Webcam] Sei ancora nell'inquadratura: ricostruisco lo "
+                            "sfondo. Per un risultato perfetto premi SPAZIO e resta "
+                            "fuori per 4 secondi."
                         )
                     else:
                         background = candidate
@@ -988,6 +1037,7 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                                   f"posa mantenuta={holding}")
                             last_gesture_report = now
                         if start_goku_on_pose(state, holding, time.perf_counter()):
+                            print("[Goku] Teletrasporto avviato.")
                             if vanish_sound is not None:
                                 vanish_sound.play()
 
