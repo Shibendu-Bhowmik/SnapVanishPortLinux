@@ -18,7 +18,7 @@ Clone the repository and launch the local menu:
 git clone https://github.com/ATLURI0001/SnapVanish.git
 cd SnapVanish
 .\AVVIA_LOCALE.bat
-Choose a mode in the startup menu. For background capture, step out of the camera frame for approximately four seconds, then step back in. If you stay in frame, SnapVanish rebuilds the room behind you instead of using a still photo of you as the clean plate.
+Choose a mode in the startup menu. For background capture, step out of the camera frame for approximately four seconds, then step back in. If you stay in frame, SnapVanish rebuilds the room behind you instead of using a still photo of you as the clean plate. The plate follows you between rooms: when the scene stops matching the room it was captured in, the background is re-acquired automatically within a couple of seconds, and SPAZIO forces it at any time.
 Launch with a specific mode
 .\AVVIA_LOCALE.bat --mode normal
 .\AVVIA_LOCALE.bat --mode particles

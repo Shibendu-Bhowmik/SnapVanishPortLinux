@@ -137,7 +137,7 @@ class MenuWiringTests(unittest.TestCase):
         self.assertEqual(camera.call_args.args[2], "goku")
 
 
-def run_camera_loop(keys, frames, mode="normal", vanish_seconds=1e-6):
+def run_camera_loop(keys, frames, mode="normal", vanish_seconds=1e-6, constants=None):
     """Esegue run_camera con una webcam finta e tasti programmati."""
     capture = Mock()
     capture.read.side_effect = [
@@ -160,6 +160,8 @@ def run_camera_loop(keys, frames, mode="normal", vanish_seconds=1e-6):
         mocks.enter_context(patch.object(app, "CALIBRATION_SECONDS", 0.0))
         mocks.enter_context(patch.object(app, "BACKGROUND_SAMPLE_SECONDS", 0.0))
         mocks.enter_context(patch.object(app, "VANISH_SECONDS", vanish_seconds))
+        for name, value in (constants or {}).items():
+            mocks.enter_context(patch.object(app, name, value))
         fullscreen = mocks.enter_context(patch.object(app, "set_fullscreen"))
         mocks.enter_context(patch.object(app.cv2, "namedWindow"))
         mocks.enter_context(patch.object(app.cv2, "resizeWindow"))

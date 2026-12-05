@@ -75,6 +75,16 @@ GOKU_ANCHOR_MEMORY_SECONDS = 2.0
 # measures ~2%, a person in frame 15-35%. Otherwise the "vanish" would swap
 # the live body for a still photo of the same body.
 BACKGROUND_PERSON_LIMIT = 0.10
+# The clean plate belongs to the room it was captured in. A new room changes
+# almost every pixel (measured: ~50 median), while a body covering even 60% of
+# the frame and a +/-20% lighting change stay under 32 when the low percentile
+# is used, so the check reads that percentile instead of the whole picture.
+SCENE_CHANGE_THRESHOLD = 40.0
+SCENE_LOW_PERCENTILE = 20
+SCENE_CHECK_SECONDS = 0.15
+SCENE_SETTLE_SECONDS = 1.2
+SCENE_GRACE_SECONDS = 2.0
+SCENE_SAMPLE_DIVISOR = 8
 
 
 @dataclass
@@ -504,6 +514,24 @@ def background_has_person(
         data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
     )
     return background_person_coverage(segmenter, image, timestamp_ms, width, height) > BACKGROUND_PERSON_LIMIT
+
+
+def scene_mismatch(frame: np.ndarray, background: np.ndarray) -> float:
+    """Typical colour gap between the live room and the stored clean plate.
+
+    A person in frame only hides part of the room, so the low percentile stays
+    near zero for the same room and jumps when the whole scene changes.
+    """
+    height, width = frame.shape[:2]
+    small = cv2.resize(
+        frame, (max(1, width // SCENE_SAMPLE_DIVISOR), max(1, height // SCENE_SAMPLE_DIVISOR)),
+        interpolation=cv2.INTER_AREA,
+    ).astype(np.int16)
+    reference = cv2.resize(
+        background, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_AREA
+    ).astype(np.int16)
+    difference = np.abs(small - reference).mean(axis=2)
+    return float(np.percentile(difference, SCENE_LOW_PERCENTILE))
 
 
 def alpha_composite(person: np.ndarray, background: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -980,9 +1008,13 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
     virtual_camera_initialized = False
     calibration_remaining = None
     last_gesture_report = 0.0
+    last_scene_check = 0.0
+    scene_changed_since: float | None = None
+    scene_grace_until = 0.0
     started = time.perf_counter()
     print("[Webcam] Esci dall'inquadratura per 4 secondi: acquisisco lo sfondo.")
     print("[Webcam] Comandi nella finestra: SPAZIO nuovo sfondo, R riappari, V svanisci, F fullscreen, Q esci.")
+    print("[Webcam] Se cambi stanza lo sfondo viene riacquisito da solo.")
 
     try:
         while True:
@@ -1002,6 +1034,38 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
             if mode == "normal" and (dissolve_field is None or dissolve_field.shape != (height, width)):
                 dissolve_field, sparkle_noise = make_dissolve_fields(height, width)
             now = time.perf_counter()
+
+            # The plate was captured in one room; a different room would replay
+            # the old one after vanishing, so re-acquire when the scene stops
+            # matching for a moment.
+            if (
+                background is not None
+                and state.phase in ("ready", "vanished")
+                and now >= scene_grace_until
+                and now - last_scene_check >= SCENE_CHECK_SECONDS
+            ):
+                last_scene_check = now
+                if scene_mismatch(camera_frame, background) >= SCENE_CHANGE_THRESHOLD:
+                    if scene_changed_since is None:
+                        scene_changed_since = now
+                    if now - scene_changed_since >= SCENE_SETTLE_SECONDS:
+                        print(
+                            "[Webcam] Stanza diversa: acquisisco il nuovo sfondo. "
+                            "Esci dall'inquadratura."
+                        )
+                        state.phase = "calibrating"
+                        state.calibration_started = now
+                        state.vanish_started = None
+                        log_anchor = None
+                        last_mask = None
+                        last_mask_at = float("-inf")
+                        vanished_frame = None
+                        background_samples.clear()
+                        calibration_remaining = None
+                        scene_changed_since = None
+                        scene_grace_until = now + SCENE_GRACE_SECONDS
+                else:
+                    scene_changed_since = None
 
             elapsed_ms = int((now - started) * 1000)
             mp_image = None
@@ -1046,6 +1110,8 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                         background = candidate
                         state.phase = "ready"
                         print("[Webcam] Sfondo pronto. Puoi rientrare nell'inquadratura.")
+                    scene_changed_since = None
+                    scene_grace_until = now + SCENE_GRACE_SECONDS
                 display = camera_frame
 
             elif background is None:
@@ -1174,6 +1240,8 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
                 vanished_frame = None
                 background_samples.clear()
                 calibration_remaining = None
+                scene_changed_since = None
+                scene_grace_until = now + SCENE_GRACE_SECONDS
                 print("[Webcam] Esci dall'inquadratura per 4 secondi: acquisisco il nuovo sfondo.")
             elif key == ord("r"):
                 if background is not None:
