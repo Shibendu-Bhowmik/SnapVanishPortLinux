@@ -30,7 +30,7 @@ try:
         EFFECT_SECONDS, joined_hands_from_landmarks, landed_log_anchor,
         load_log, overlay_log, render_substitution, substitution_anchor,
     )
-    from .vanish_sound import SOUND_PATH, VanishSound
+    from .vanish_sound import GOKU_SOUND_PATH, SOUND_PATH, VanishSound
 except ImportError:
     from goku_effect import (
         EFFECT_SECONDS as GOKU_SECONDS, HOLD_SECONDS as GOKU_HOLD_SECONDS,
@@ -41,7 +41,7 @@ except ImportError:
         EFFECT_SECONDS, joined_hands_from_landmarks, landed_log_anchor,
         load_log, overlay_log, render_substitution, substitution_anchor,
     )
-    from vanish_sound import SOUND_PATH, VanishSound
+    from vanish_sound import GOKU_SOUND_PATH, SOUND_PATH, VanishSound
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -424,18 +424,72 @@ def background_person_coverage(
     return float((person_mask(segmenter, image, timestamp_ms, width, height) > 0.5).mean())
 
 
+def _fill_from_edges(frame: np.ndarray, solid: np.ndarray) -> np.ndarray:
+    """Stretch the real pixels just outside a silhouette back across it.
+
+    Every masked row becomes a linear ramp between the closest clean pixels on
+    its left and right, so walls keep their colour and their edges instead of
+    turning into the smear that inpainting a whole body produces. Rows with no
+    clean pixel at all are filled from the nearest clean rows above and below.
+    """
+    height, width = solid.shape
+    filled = frame.copy()
+    columns = np.broadcast_to(np.arange(width), (height, width))
+    known = ~solid
+
+    left = np.maximum.accumulate(np.where(known, columns, -1), axis=1)
+    right = np.minimum.accumulate(np.where(known, columns, width)[:, ::-1], axis=1)[:, ::-1]
+    left_ok, right_ok = left >= 0, right < width
+    left_c = np.clip(left, 0, width - 1)
+    right_c = np.clip(right, 0, width - 1)
+    left_values = np.take_along_axis(frame, left_c[:, :, None], axis=1).astype(np.float32)
+    right_values = np.take_along_axis(frame, right_c[:, :, None], axis=1).astype(np.float32)
+    weight = ((columns - left_c) / np.maximum(right_c - left_c, 1))[:, :, None]
+    ramp = left_values * (1.0 - weight) + right_values * weight
+    ramp = np.where(left_ok[:, :, None], ramp, right_values)
+    ramp = np.where(right_ok[:, :, None], ramp, left_values)
+    usable = solid & (left_ok | right_ok)
+    filled[usable] = np.rint(np.clip(ramp[usable], 0, 255)).astype(np.uint8)
+
+    remaining = solid & ~usable
+    if remaining.any():
+        rows = np.broadcast_to(np.arange(height)[:, None], (height, width))
+        open_pixels = ~remaining
+        above = np.maximum.accumulate(np.where(open_pixels, rows, -1), axis=0)
+        below = np.minimum.accumulate(
+            np.where(open_pixels, rows, height)[::-1], axis=0
+        )[::-1]
+        above_c = np.clip(above, 0, height - 1)
+        below_c = np.clip(below, 0, height - 1)
+        top = np.take_along_axis(filled, above_c[:, :, None], axis=0).astype(np.float32)
+        bottom = np.take_along_axis(filled, below_c[:, :, None], axis=0).astype(np.float32)
+        weight = ((rows - above_c) / np.maximum(below_c - above_c, 1))[:, :, None]
+        ramp = top * (1.0 - weight) + bottom * weight
+        ramp = np.where((above >= 0)[:, :, None], ramp, bottom)
+        ramp = np.where((below < height)[:, :, None], ramp, top)
+        filled[remaining] = np.rint(np.clip(ramp[remaining], 0, 255)).astype(np.uint8)
+    return filled
+
+
 def build_clean_plate(frame: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """Rebuild the room behind a person who is still in frame.
 
-    Used when the 4 second capture still contains someone: inpainting the
-    silhouette keeps the vanish working (and never freezes the live body into
-    a still photo) even without stepping out of the frame.
+    Used when the 4 second capture still contains someone: the silhouette is
+    replaced by the room around it, never by a blurred inpaint, which left a
+    soft patch exactly where the head had been. The vanish therefore reveals a
+    sharp background even without stepping out of the frame.
     """
     binary = (mask > 0.45).astype(np.uint8) * 255
     if not binary.any():
         return frame.copy()
     binary = cv2.dilate(binary, np.ones((9, 9), np.uint8), iterations=2)
-    return cv2.inpaint(frame, binary, 7, cv2.INPAINT_TELEA)
+    solid = binary > 0
+    repaired = _fill_from_edges(frame, solid)
+    feather = cv2.GaussianBlur(solid.astype(np.float32), (0, 0), 2.0)[:, :, None]
+    return np.rint(
+        frame.astype(np.float32) * (1.0 - feather)
+        + repaired.astype(np.float32) * feather
+    ).astype(np.uint8)
 
 
 def background_has_person(
@@ -837,24 +891,29 @@ def set_fullscreen(enabled: bool) -> None:
 
 
 def audio_decoder_available() -> bool:
-    """True when pygame.mixer or the ffplay fallback can decode vanish.MP3."""
+    """True when pygame.mixer or the ffplay fallback can decode the sounds."""
     try:
-        import pygame.mixer  # noqa: F401  (decoder bundled with the build)
+        import pygame.mixer  # noqa: F401  (pygame can ship without SDL2_mixer)
+        from pygame import mixer
+        mixer.get_init()
         return True
-    except ImportError:
+    except (ImportError, NotImplementedError):
         return shutil.which("ffplay") is not None
 
 
 def self_test() -> int:
     """Check bundled resources and model initialization without opening a webcam."""
-    required = (SEGMENTER_MODEL, GESTURE_MODEL, HAND_MODEL, FACE_MODEL, SOUND_PATH)
+    required = (
+        SEGMENTER_MODEL, GESTURE_MODEL, HAND_MODEL, FACE_MODEL, SOUND_PATH,
+        GOKU_SOUND_PATH,
+    )
     missing = [path.name for path in required if not path.is_file()]
     if missing:
         raise RuntimeError(f"Risorse mancanti: {', '.join(missing)}")
     load_log()
     if not audio_decoder_available():
         raise RuntimeError(
-            "Nessun decoder audio per vanish.MP3: installa pygame con il mixer "
+            "Nessun decoder audio per gli effetti: installa pygame con il mixer "
             "oppure ffmpeg (comando ffplay)."
         )
     for mode in ("normal", "naruto", "goku"):
@@ -889,8 +948,10 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str) -> int
     log_sprite = load_log() if mode == "naruto" else None
     vanish_sound = None
     if mode in ("naruto", "goku"):
+        # Naruto uses the substitution MP3, Goku the Instant Transmission whoosh.
+        sound_path = GOKU_SOUND_PATH if mode == "goku" else SOUND_PATH
         try:
-            vanish_sound = VanishSound()
+            vanish_sound = VanishSound(sound_path)
         except RuntimeError as error:
             # Linux senza server audio (o senza pygame/ffplay): nessun blocco.
             print(f"[Audio] {error}\n[Audio] Proseguo senza effetto sonoro.")

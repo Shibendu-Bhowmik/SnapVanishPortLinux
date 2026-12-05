@@ -65,6 +65,17 @@ def _blend(person: np.ndarray, background: np.ndarray, alpha: np.ndarray) -> np.
     ).astype(np.uint8)
 
 
+def _silhouette(mask: np.ndarray) -> np.ndarray:
+    """Crisp body alpha from the soft segmenter mask.
+
+    The segmenter returns a feathery mask; blending it straight over the plate
+    leaves a half-transparent copy of the face, which reads as a blurred ghost
+    around the head once the teleport starts. A steep ramp keeps the body opaque
+    right up to its edge.
+    """
+    return np.clip((mask - 0.06) / 0.40, 0.0, 1.0)
+
+
 def _smoothstep(value: float) -> float:
     value = min(1.0, max(0.0, value))
     return value * value * (3.0 - 2.0 * value)
@@ -78,7 +89,7 @@ def render_teleport(
 ) -> np.ndarray:
     """Composite one Instant-Transmission animation frame."""
     if progress <= 0.004:
-        return _blend(frame, background, mask)
+        return _blend(frame, background, _silhouette(mask))
     if progress >= 0.999:
         return background.copy()
 
@@ -106,18 +117,23 @@ def render_teleport(
         local, drift, (right - left, bottom - top), borderMode=cv2.BORDER_REPLICATE
     )
     body_mask = cv2.warpAffine(
-        local_mask, drift, (right - left, bottom - top),
+        _silhouette(local_mask), drift, (right - left, bottom - top),
         borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
     )
-    alpha = body_mask * (max(0.0, 1.0 - eased) ** 0.6)
+    # The body dissolves upwards instead of fading out as a whole, so it is
+    # never left as a half-transparent (blurry) copy of the face over the plate.
+    rows = np.linspace(0.0, 1.0, bottom - top, dtype=np.float32)[:, None]
+    sweep = np.clip((rows - eased * 1.10) / 0.10, 0.0, 1.0)
+    alpha = body_mask * sweep
     output = _blend(body, plate, alpha)
 
-    # Cyan ki aura hugging the silhouette (follows the upward drift).
-    aura = cv2.GaussianBlur(body_mask, (0, 0), sigmaX=7.0, sigmaY=7.0)
-    aura = np.clip(aura * (1.0 - eased) * 2.4, 0.0, 1.0)[:, :, None]
+    # Cyan ki aura around the body. It is additive and follows the body alpha,
+    # so no halo or smudge of the person stays on the clean plate afterwards.
+    aura = cv2.GaussianBlur(body_mask, (0, 0), sigmaX=5.0, sigmaY=5.0)
+    aura = np.clip(aura * alpha * 1.6, 0.0, 1.0)[:, :, None]
     ki = np.array((255, 240, 140), dtype=np.float32)  # BGR cyan-white.
     output = np.clip(
-        output.astype(np.float32) * (1.0 - aura * 0.6) + ki * aura * 0.6, 0, 255
+        output.astype(np.float32) + ki * aura * 0.7, 0, 255
     ).astype(np.uint8)
 
     # Light streaks rushing upwards.
@@ -132,10 +148,15 @@ def render_teleport(
     streaks = cv2.GaussianBlur(streaks, (0, 0), 1.1).astype(np.float32)
     output = np.clip(output.astype(np.float32) + streaks * 0.8, 0, 255).astype(np.uint8)
 
-    # Final teleport flash, then the empty background takes over.
+    # Final teleport flash, shaped like the silhouette: a full-frame pulse
+    # would flash a white box around where the person stood.
     if progress > 0.72:
-        flash = math.sin(math.pi * min(1.0, (progress - 0.72) / 0.28)) * 0.72
-        output = np.clip(output.astype(np.float32) + 255.0 * flash, 0, 255).astype(np.uint8)
+        flash = math.sin(math.pi * min(1.0, (progress - 0.72) / 0.28)) * 0.85
+        flare = cv2.GaussianBlur(body_mask, (0, 0), sigmaX=11.0, sigmaY=11.0)
+        flare = np.clip(flare * 1.5 + body_mask, 0.0, 1.0)[:, :, None]
+        output = np.clip(
+            output.astype(np.float32) + 255.0 * flash * flare, 0, 255
+        ).astype(np.uint8)
 
     canvas = background.copy()
     canvas[area] = output

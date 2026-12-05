@@ -1,4 +1,4 @@
-"""Preload the Naruto MP3 and play it without blocking video frames."""
+"""Preload a vanish sound effect and play it without blocking video frames."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from typing import Callable
 
 
 SOUND_PATH = Path(__file__).resolve().parent / "assets" / "vanish.MP3"
+# Instant Transmission: a short ki charge, a downward whoosh and a pop.
+GOKU_SOUND_PATH = Path(__file__).resolve().parent / "assets" / "goku_teleport.wav"
 PAN_LAWS = ("linear", "constant_power")
 
 
@@ -55,9 +57,9 @@ class VanishSound:
                 if alt_path.is_file():
                     path = alt_path
                 else:
-                    raise RuntimeError(f"Audio Naruto non trovato: {path}")
+                    raise RuntimeError(f"Audio dell'effetto non trovato: {path}")
             else:
-                raise RuntimeError(f"Audio Naruto non trovato: {path}")
+                raise RuntimeError(f"Audio dell'effetto non trovato: {path}")
         self.path = path
 
         os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -82,11 +84,19 @@ class VanishSound:
         self.set_pan_law(pan_law)
         self._pre_mute_volume = self.volume if self.volume > 0.0 else 1.0
         try:
+            import pygame.mixer  # noqa: F401  (fallisce subito senza SDL2_mixer)
             from pygame import mixer
-        except ImportError:
+            # Alcune build di pygame espongono il modulo ma non lo possono
+            # inizializzare: in quel caso si riproduce con ffplay.
+            mixer.get_init()
+        except (ImportError, NotImplementedError):
+            mixer = None
+        if mixer is None:
             self.ffplay = shutil.which("ffplay")
             if self.ffplay is None:
-                raise RuntimeError("Per riprodurre vanish.MP3 installa pygame o ffplay.")
+                raise RuntimeError(
+                    f"Per riprodurre {path.name} installa pygame con il mixer o ffplay."
+                )
             return
 
         self.mixer = mixer
@@ -103,7 +113,7 @@ class VanishSound:
                 except Exception:
                     pass
                 self.owns_mixer = False
-            raise RuntimeError(f"Impossibile aprire l'audio Naruto: {error}") from error
+            raise RuntimeError(f"Impossibile aprire l'audio dell'effetto: {error}") from error
 
     def set_volume(self, volume: float) -> None:
         """Set playback volume clamped between 0.0 and 1.0."""
@@ -326,7 +336,7 @@ class VanishSound:
     def play(self, loops: int = 0, fade_ms: int = 0, force: bool = False) -> bool:
         with self._lock:
             if self._closed:
-                raise RuntimeError("Audio Naruto già chiuso.")
+                raise RuntimeError("Audio dell'effetto già chiuso.")
             if not isinstance(loops, int) or isinstance(loops, bool):
                 loops = 0
             loops = max(-1, min(100, loops))
@@ -362,19 +372,19 @@ class VanishSound:
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 except OSError as error:
-                    raise RuntimeError(f"Impossibile avviare l'audio Naruto: {error}") from error
+                    raise RuntimeError(f"Impossibile avviare l'audio dell'effetto: {error}") from error
                 self._last_play_ts = now
                 self._play_count += 1
                 return True
             if self.sound is None:
-                raise RuntimeError("Audio Naruto non inizializzato.")
+                raise RuntimeError("Audio dell'effetto non inizializzato.")
             self.sound.stop()
             if fade_ms > 0:
                 channel = self.sound.play(loops=loops, fade_ms=fade_ms)
             else:
                 channel = self.sound.play(loops=loops)
             if channel is None:
-                raise RuntimeError("Impossibile avviare l'audio Naruto: nessun canale libero.")
+                raise RuntimeError("Impossibile avviare l'audio dell'effetto: nessun canale libero.")
             self.channel = channel
             self._paused = False
             self._last_play_ts = now

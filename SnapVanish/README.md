@@ -59,6 +59,22 @@ Virtual camera through v4l2loopback:
 
 Then select **SnapVanish** as the camera in your video-call or streaming app. Without the module the app still runs with the local preview only.
 
+Use it in Discord (or Zoom, Meet, OBS):
+
+    sudo modprobe v4l2loopback video_nr=10 card_label=SnapVanish exclusive_caps=1
+    ./SnapVanish/dist/VanishCam --mode goku     # keep this window open
+
+Discord -> User Settings -> Voice & Video -> Camera -> **SnapVanish**, then click
+the video button in a call. Discord only lists the cameras that exist when it
+builds its list, so load the module and start SnapVanish first, then press
+Refresh. The SnapVanish preview window stays local; Discord receives the
+processed frames from `/dev/video10` only.
+
+The effects play on your normal speakers (Naruto: `assets/vanish.MP3`, Goku: the
+synthesised Instant Transmission whoosh in `assets/goku_teleport.wav`). The sound
+is not mixed into the virtual camera, so it is not sent to Discord; share the
+system audio if you want viewers to hear it.
+
 Build a standalone executable (from the repository root):
 
     ./BUILD_LINUX.sh

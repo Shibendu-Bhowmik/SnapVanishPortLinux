@@ -1,3 +1,10 @@
+# Goku teleport sound
+
+`goku_teleport.wav` is synthesised, not sampled: a short rising ki charge
+(220 -> 1800 Hz), a downward instant-transmission sweep (1500 -> 110 Hz), a
+band-passed air whoosh, a bright transient, an 78 Hz arrival thump and a small
+feedback-delay tail. Generated with numpy at 44100 Hz stereo, 1.15 s.
+
 # Substitution log sprite
 
 `substitution_log.png` was generated with the built-in ImageGen tool. The user

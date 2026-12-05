@@ -134,6 +134,28 @@ class TeleportTests(unittest.TestCase):
         )
 
 
+class CleanPlateTests(unittest.TestCase):
+    def test_rebuild_keeps_sharp_room_colours_instead_of_a_blur(self):
+        height, width = 80, 120
+        wall = np.zeros((height, width, 3), np.uint8)
+        for y in range(height):
+            wall[y, :] = (y * 3 % 250, 120, 40)
+        person = wall.copy()
+        person[20:70, 40:80] = (0, 0, 255)  # rosso: la persona davanti al muro
+        mask = np.zeros((height, width), np.float32)
+        mask[18:72, 38:82] = 1.0
+        plate = app.build_clean_plate(person, mask)
+        self.assertLess(int(plate[18:72, 38:82, 2].max()), 60)  # niente rosso
+        for y in range(28, 62):
+            np.testing.assert_array_equal(plate[y, 50:70], wall[y, 50:70])
+
+    def test_empty_mask_returns_the_frame_untouched(self):
+        frame = np.arange(60 * 80 * 3, dtype=np.uint8).reshape(60, 80, 3)
+        np.testing.assert_array_equal(
+            app.build_clean_plate(frame, np.zeros((60, 80), np.float32)), frame
+        )
+
+
 class GokuVideoLoopTests(unittest.TestCase):
     def test_pose_triggers_the_teleport_on_preview_and_virtual_camera(self):
         frames = [np.full((80, 120, 3), 20 + 4 * index, np.uint8) for index in range(40)]
@@ -149,7 +171,8 @@ class GokuVideoLoopTests(unittest.TestCase):
             mocks.enter_context(patch.object(app, "download_models"))
             mocks.enter_context(patch.object(app, "open_camera", return_value=capture))
             mocks.enter_context(patch.object(app, "create_tasks", return_value=(segmenter, recognizer)))
-            mocks.enter_context(patch.object(app, "VanishSound", return_value=Mock()))
+            sound_factory = mocks.enter_context(
+                patch.object(app, "VanishSound", return_value=Mock()))
             mocks.enter_context(patch.object(app, "open_virtual_camera", return_value=virtual))
             mocks.enter_context(patch.object(app, "person_mask", return_value=np.ones((80, 120), np.float32)))
             mocks.enter_context(patch.object(app, "background_person_coverage", return_value=0.0))
@@ -165,6 +188,8 @@ class GokuVideoLoopTests(unittest.TestCase):
             mocks.enter_context(patch("builtins.print"))
             self.assertEqual(app.run(), 0)
         recognizer.recognize_pose.assert_called()
+        # Goku plays its own Instant Transmission whoosh, not the Naruto MP3.
+        self.assertEqual(sound_factory.call_args.args, (app.GOKU_SOUND_PATH,))
         self.assertTrue(any(np.any(shown != frames[index])
                             for index, shown in enumerate(preview)))
 

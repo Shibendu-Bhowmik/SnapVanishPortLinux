@@ -3,13 +3,36 @@ import subprocess
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from vanish_sound import VanishSound, SOUND_PATH, compute_stereo_gains
+from vanish_sound import (
+    GOKU_SOUND_PATH, SOUND_PATH, VanishSound, compute_stereo_gains,
+)
 
 
 class TestVanishSound(unittest.TestCase):
     def test_sound_asset_exists(self):
         self.assertTrue(SOUND_PATH.is_file(), f"Asset sound must exist at {SOUND_PATH}")
+
+    def test_goku_sound_asset_exists(self):
+        self.assertTrue(
+            GOKU_SOUND_PATH.is_file(), f"Asset sound must exist at {GOKU_SOUND_PATH}"
+        )
+
+    def test_pygame_without_mixer_falls_back_to_ffplay(self):
+        broken = Mock()
+        broken.get_init.side_effect = NotImplementedError("No module named 'pygame.mixer'")
+        process = Mock()
+        process.poll.return_value = None
+        with patch.dict("sys.modules", {"pygame": SimpleNamespace(mixer=broken),
+                                        "pygame.mixer": broken}), \
+             patch("shutil.which", return_value="/usr/bin/ffplay"), \
+             patch("subprocess.Popen", return_value=process) as popen:
+            vs = VanishSound(GOKU_SOUND_PATH)
+            self.assertEqual(vs.ffplay, "/usr/bin/ffplay")
+            self.assertTrue(vs.play())
+            self.assertIn(str(GOKU_SOUND_PATH), popen.call_args[0][0])
+            vs.close()
 
     def test_missing_file_raises_runtime_error(self):
         bogus_path = Path("non_existent_file.mp3")
